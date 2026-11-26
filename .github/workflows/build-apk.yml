@@ -1,0 +1,103 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack the project zip
+        run: |
+          zip=$(ls *.zip 2>/dev/null | head -1)
+          if [ -z "$zip" ]; then
+            echo "::error::No .zip found in the repo root. Upload PushLock-app.zip next to the .github folder."
+            exit 1
+          fi
+          unzip -q "$zip" -d unpacked
+          settings=$(find unpacked -name settings.gradle.kts | head -1)
+          if [ -z "$settings" ]; then
+            echo "::error::settings.gradle.kts not found inside $zip."
+            exit 1
+          fi
+          mkdir proj
+          cp -r "$(dirname "$settings")"/. proj/
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      # Release APKs must be signed to install. If you haven't added your own key as
+      # repository secrets, a new one is generated (and saved as the "signing-key" artifact).
+      - name: Prepare signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          SECRET_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          SECRET_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            store_pw="$SECRET_STORE_PASSWORD"; alias="$SECRET_KEY_ALIAS"; key_pw="$SECRET_KEY_PASSWORD"
+          else
+            store_pw=$(openssl rand -hex 16); key_pw="$store_pw"; alias=pushlock
+            keytool -genkeypair -keystore "$RUNNER_TEMP/release.jks" -alias "$alias" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$store_pw" -keypass "$key_pw" -dname "CN=Push-up Lock"
+            mkdir -p keyinfo
+            cp "$RUNNER_TEMP/release.jks" keyinfo/
+            printf 'alias=%s\npassword=%s\n' "$alias" "$store_pw" > keyinfo/key-info.txt
+            echo "GENERATED_KEY=1" >> "$GITHUB_ENV"
+            echo "::warning::No signing secrets found, so a new key was generated. To update the app later without uninstalling, keep the signing-key artifact and add it as secrets."
+          fi
+          echo "::add-mask::$store_pw"
+          echo "::add-mask::$key_pw"
+          {
+            echo "KEYSTORE_PATH=$RUNNER_TEMP/release.jks"
+            echo "KEYSTORE_PASSWORD=$store_pw"
+            echo "KEY_ALIAS=$alias"
+            echo "KEY_PASSWORD=$key_pw"
+          } >> "$GITHUB_ENV"
+
+      - name: Build release APK
+        working-directory: proj
+        run: |
+          set +e
+          gradle assembleRelease --no-daemon --console=plain 2>&1 | tee build.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            {
+              echo "## Build errors"
+              echo '```'
+              grep -E "^e: " build.log | head -30
+              sed -n '/What went wrong/,/\* Try/p' build.log | head -30
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit $status
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-log
+          path: proj/build.log
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pushup-lock-release-apk
+          path: proj/app/build/outputs/apk/release/app-release.apk
+
+      - uses: actions/upload-artifact@v4
+        if: env.GENERATED_KEY == '1'
+        with:
+          name: signing-key
+          path: keyinfo/
